@@ -1,105 +1,49 @@
 require('dotenv').config();
-const express = require('express');
-const session = require('express-session');
-const PgSession = require('connect-pg-simple')(session);
-const helmet = require('helmet');
-const rateLimit = require('express-rate-limit');
-const bcrypt = require('bcryptjs');
-const { parse } = require('csv-parse/sync');
-const { pool, initDb } = require('./db');
-
-if (process.env.NODE_ENV === 'production' && (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32)) {
-  throw new Error('Set SESSION_SECRET to a random value of at least 32 characters in production.');
-}
-const app = express();
-app.set('trust proxy', 1);
-app.use(helmet({ contentSecurityPolicy: false }));
-app.use(express.json({ limit: '2mb' }));
-app.use(express.urlencoded({ extended: true, limit: '2mb' }));
-app.use(session({
-  store: new PgSession({ pool, tableName: 'session', createTableIfMissing: true }),
-  secret: process.env.SESSION_SECRET || 'local-development-only-change-this-secret',
-  resave: false, saveUninitialized: false,
-  cookie: { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 8*60*60*1000 }
-}));
-app.use(express.static('public'));
-app.use('/api/auth', rateLimit({ windowMs: 15*60*1000, limit: 30 }));
-const asyncRoute = fn => (req,res,next) => Promise.resolve(fn(req,res,next)).catch(next);
-const auth = (req,res,next) => req.session.user ? next() : res.status(401).json({error:'Please sign in.'});
-const admin = (req,res,next) => req.session.user?.role === 'admin' ? next() : res.status(403).json({error:'Administrator access required.'});
-const validPhone = p => /^\+?[0-9]{10,15}$/.test(String(p).replace(/[\s()-]/g,''));
-
-app.get('/api/health', asyncRoute(async(req,res) => {
-  await pool.query('SELECT 1'); res.json({ok:true, app:'FahimSMS', database:'connected'});
-}));
-app.post('/api/auth/login', asyncRoute(async(req,res) => {
-  const email=String(req.body.email||'').trim().toLowerCase(), password=String(req.body.password||'');
-  const q=await pool.query('SELECT id,name,email,password_hash,role FROM users WHERE email=$1 AND active=true',[email]);
-  if(!q.rowCount || !await bcrypt.compare(password,q.rows[0].password_hash)) return res.status(401).json({error:'Email or password is incorrect.'});
-  const u=q.rows[0]; req.session.user={id:u.id,name:u.name,email:u.email,role:u.role};
-  res.json({user:req.session.user});
-}));
-app.post('/api/auth/logout',(req,res)=>req.session.destroy(()=>res.json({ok:true})));
-app.get('/api/me',(req,res)=>res.json({user:req.session.user||null}));
-app.post('/api/auth/users',auth,admin,asyncRoute(async(req,res)=>{
-  const {name,email,password,role='user'}=req.body;
-  if(!name||!email||!password||String(password).length<10) return res.status(400).json({error:'Name, email and a password of at least 10 characters are required.'});
-  const hash=await bcrypt.hash(password,12);
-  const q=await pool.query('INSERT INTO users(name,email,password_hash,role) VALUES($1,$2,$3,$4) RETURNING id,name,email,role',[name,String(email).toLowerCase(),hash,role==='admin'?'admin':'user']);
-  res.status(201).json(q.rows[0]);
-}));
-app.get('/api/dashboard',auth,asyncRoute(async(req,res)=>{
-  const [contacts,campaigns,logs,groups]=await Promise.all([
-    pool.query('SELECT COUNT(*)::int n FROM contacts'),
-    pool.query('SELECT COUNT(*)::int n FROM campaigns'),
-    pool.query("SELECT COUNT(*) FILTER(WHERE status='sent')::int sent, COUNT(*) FILTER(WHERE status='failed')::int failed, COUNT(*)::int total FROM sms_logs"),
-    pool.query('SELECT COUNT(DISTINCT group_name)::int n FROM contacts')
-  ]);
-  res.json({contacts:contacts.rows[0].n,campaigns:campaigns.rows[0].n,groups:groups.rows[0].n,...logs.rows[0],provider:process.env.SMS_PROVIDER||'disabled'});
-}));
-app.get('/api/contacts',auth,asyncRoute(async(req,res)=>{
-  const q=await pool.query('SELECT * FROM contacts ORDER BY created_at DESC LIMIT 1000');res.json(q.rows);
-}));
-app.post('/api/contacts',auth,asyncRoute(async(req,res)=>{
-  const {name='',phone,group_name='General'}=req.body;
-  if(!validPhone(phone)) return res.status(400).json({error:'Enter a valid phone number with country code where needed.'});
-  const p=String(phone).replace(/[\s()-]/g,'');
-  const q=await pool.query('INSERT INTO contacts(name,phone,group_name) VALUES($1,$2,$3) ON CONFLICT(phone) DO UPDATE SET name=EXCLUDED.name,group_name=EXCLUDED.group_name RETURNING *',[name,p,group_name||'General']);
-  res.status(201).json(q.rows[0]);
-}));
-app.delete('/api/contacts/:id',auth,asyncRoute(async(req,res)=>{await pool.query('DELETE FROM contacts WHERE id=$1',[req.params.id]);res.json({ok:true});}));
-app.post('/api/contacts/import',auth,asyncRoute(async(req,res)=>{
-  const rows=parse(String(req.body.csv||''),{skip_empty_lines:true,relax_column_count:true});
-  let added=0,skipped=0;
-  for(const row of rows.slice(1,5001)){
-    const [name,phone,group='General']=row;
-    if(!validPhone(phone)){skipped++;continue;}
-    const p=String(phone).replace(/[\s()-]/g,'');
-    const q=await pool.query('INSERT INTO contacts(name,phone,group_name) VALUES($1,$2,$3) ON CONFLICT(phone) DO NOTHING',[name||'',p,group||'General']);
-    q.rowCount?added++:skipped++;
-  }
-  res.json({added,skipped});
-}));
-app.get('/api/groups',auth,asyncRoute(async(req,res)=>{const q=await pool.query('SELECT group_name,COUNT(*)::int count FROM contacts GROUP BY group_name ORDER BY group_name');res.json(q.rows);}));
-app.get('/api/campaigns',auth,asyncRoute(async(req,res)=>{const q=await pool.query('SELECT * FROM campaigns ORDER BY created_at DESC LIMIT 200');res.json(q.rows);}));
-app.post('/api/campaigns',auth,asyncRoute(async(req,res)=>{
-  const {title,message,group_name='All Contacts'}=req.body;
-  if(!title||!message) return res.status(400).json({error:'Campaign title and message are required.'});
-  const contacts=group_name==='All Contacts'
-    ? await pool.query('SELECT phone FROM contacts')
-    : await pool.query('SELECT phone FROM contacts WHERE group_name=$1',[group_name]);
-  if(!contacts.rowCount) return res.status(400).json({error:'No contacts found for this audience.'});
-  const c=await pool.query("INSERT INTO campaigns(title,message,recipient_count,status,provider,created_by) VALUES($1,$2,$3,'queued',$4,$5) RETURNING *",[title,message,contacts.rowCount,process.env.SMS_PROVIDER||'disabled',req.session.user.id]);
-  for(const person of contacts.rows) await pool.query('INSERT INTO sms_logs(campaign_id,phone,message,status,error) VALUES($1,$2,$3,$4,$5)',[c.rows[0].id,person.phone,message,'queued','Waiting for an approved SMS gateway']);
-  res.status(201).json({...c.rows[0],notice:'Campaign saved to queue. No SMS was sent because a live provider API is not configured.'});
-}));
-app.get('/api/reports',auth,asyncRoute(async(req,res)=>{
- const q=await pool.query('SELECT l.*,c.title campaign_title FROM sms_logs l LEFT JOIN campaigns c ON c.id=l.campaign_id ORDER BY l.created_at DESC LIMIT 500');res.json(q.rows);
-}));
-app.get('/api/templates',auth,asyncRoute(async(req,res)=>{const q=await pool.query('SELECT * FROM templates ORDER BY created_at DESC');res.json(q.rows);}));
-app.post('/api/templates',auth,asyncRoute(async(req,res)=>{const {name,message}=req.body;if(!name||!message)return res.status(400).json({error:'Name and message required.'});const q=await pool.query('INSERT INTO templates(name,message) VALUES($1,$2) RETURNING *',[name,message]);res.status(201).json(q.rows[0]);}));
-app.get('/api/settings',auth,(req,res)=>res.json({provider:process.env.SMS_PROVIDER||'disabled',senderId:process.env.SMS_SENDER_ID||'',sendingEnabled:false,reason:'Configure an approved provider API on the hosting environment before enabling delivery.'}));
+const express=require('express'),session=require('express-session'),PgSession=require('connect-pg-simple')(session);
+const helmet=require('helmet'),rateLimit=require('express-rate-limit'),bcrypt=require('bcryptjs');
+const {parse}=require('csv-parse/sync');const {pool,initDb}=require('./db');
+if(process.env.NODE_ENV==='production'&&(!process.env.SESSION_SECRET||process.env.SESSION_SECRET.length<32))throw new Error('Set SESSION_SECRET to a random value of at least 32 characters in production.');
+const app=express();app.set('trust proxy',1);app.use(helmet({contentSecurityPolicy:false}));app.use(express.json({limit:'5mb'}));app.use(express.urlencoded({extended:true,limit:'5mb'}));
+app.use(session({store:new PgSession({pool,tableName:'session',createTableIfMissing:true}),secret:process.env.SESSION_SECRET||'local-development-only-change-this-secret',resave:false,saveUninitialized:false,cookie:{httpOnly:true,sameSite:'lax',secure:process.env.NODE_ENV==='production',maxAge:8*60*60*1000}}));
+app.use(express.static('public'));app.use('/api/auth',rateLimit({windowMs:15*60*1000,limit:30}));
+const route=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next),auth=(req,res,next)=>req.session.user?next():res.status(401).json({error:'Please sign in.'}),admin=(req,res,next)=>req.session.user?.role==='admin'?next():res.status(403).json({error:'Administrator access required.'});
+const phoneOK=p=>/^\+?[0-9]{10,15}$/.test(String(p||'').replace(/[\s()-]/g,'')),phone=p=>String(p||'').replace(/[\s()-]/g,'');
+app.get('/api/health',route(async(req,res)=>{await pool.query('SELECT 1');res.json({ok:true,app:'FahimSMS',database:'connected'});}));
+app.post('/api/auth/login',route(async(req,res)=>{const email=String(req.body.email||'').trim().toLowerCase(),pw=String(req.body.password||'');const q=await pool.query('SELECT id,name,email,password_hash,role FROM users WHERE email=$1 AND active=true',[email]);if(!q.rowCount||!await bcrypt.compare(pw,q.rows[0].password_hash))return res.status(401).json({error:'Email or password is incorrect.'});const u=q.rows[0];req.session.regenerate(err=>{if(err)return res.status(500).json({error:'Could not create session.'});req.session.user={id:u.id,name:u.name,email:u.email,role:u.role};res.json({user:req.session.user});});}));
+app.post('/api/auth/logout',(req,res)=>req.session.destroy(()=>res.json({ok:true})));app.get('/api/me',(req,res)=>res.json({user:req.session.user||null}));
+app.get('/api/dashboard',auth,route(async(req,res)=>{const [counts,day,month,camp]=await Promise.all([
+pool.query("SELECT COUNT(*)::int total,COUNT(*) FILTER(WHERE status='sent')::int sent,COUNT(*) FILTER(WHERE status='failed')::int failed,COUNT(*) FILTER(WHERE status='delivered')::int delivered,COUNT(*) FILTER(WHERE status IN ('queued','scheduled'))::int queued FROM sms_logs"),
+pool.query("SELECT COUNT(*)::int total,COUNT(*) FILTER(WHERE status='sent')::int sent,COUNT(*) FILTER(WHERE status='failed')::int failed FROM sms_logs WHERE created_at>=date_trunc('day',now())"),
+pool.query("SELECT COUNT(*)::int total,COUNT(*) FILTER(WHERE status='sent')::int sent,COUNT(*) FILTER(WHERE status='failed')::int failed FROM sms_logs WHERE created_at>=date_trunc('month',now())"),
+pool.query('SELECT (SELECT COUNT(*)::int FROM contacts) contacts,(SELECT COUNT(*)::int FROM campaigns) campaigns,(SELECT COUNT(DISTINCT group_name)::int FROM contacts) groups')]);
+res.json({...counts.rows[0],...camp.rows[0],daily:day.rows[0],monthly:month.rows[0],provider:process.env.SMS_PROVIDER||'disabled',balance:null,balanceAvailable:false});}));
+app.get('/api/contacts',auth,route(async(req,res)=>{const q=await pool.query('SELECT * FROM contacts ORDER BY created_at DESC LIMIT 5000');res.json(q.rows)}));
+app.post('/api/contacts',auth,route(async(req,res)=>{const {name='',group_name='General'}=req.body; if(!phoneOK(req.body.phone))return res.status(400).json({error:'Enter a valid phone number.'});const p=phone(req.body.phone);const q=await pool.query('INSERT INTO contacts(name,phone,group_name) VALUES($1,$2,$3) ON CONFLICT(phone) DO UPDATE SET name=EXCLUDED.name,group_name=EXCLUDED.group_name RETURNING *',[String(name).slice(0,120),p,String(group_name||'General').slice(0,100)]);res.status(201).json(q.rows[0])}));
+app.put('/api/contacts/:id',auth,route(async(req,res)=>{if(!phoneOK(req.body.phone))return res.status(400).json({error:'Enter a valid phone number.'});const q=await pool.query('UPDATE contacts SET name=$1,phone=$2,group_name=$3 WHERE id=$4 RETURNING *',[String(req.body.name||'').slice(0,120),phone(req.body.phone),String(req.body.group_name||'General').slice(0,100),req.params.id]);if(!q.rowCount)return res.status(404).json({error:'Contact not found.'});res.json(q.rows[0])}));
+app.delete('/api/contacts/:id',auth,route(async(req,res)=>{await pool.query('DELETE FROM contacts WHERE id=$1',[req.params.id]);res.json({ok:true})}));
+app.post('/api/contacts/import',auth,route(async(req,res)=>{const rows=parse(String(req.body.csv||''),{skip_empty_lines:true,relax_column_count:true});let added=0,skipped=0;for(const row of rows.slice(1,5001)){const [n,p,g='General']=row;if(!phoneOK(p)){skipped++;continue}const q=await pool.query('INSERT INTO contacts(name,phone,group_name) VALUES($1,$2,$3) ON CONFLICT(phone) DO NOTHING',[n||'',phone(p),g||'General']);q.rowCount?added++:skipped++}res.json({added,skipped})}));
+app.get('/api/groups',auth,route(async(req,res)=>{const q=await pool.query('SELECT group_name,COUNT(*)::int count FROM contacts GROUP BY group_name ORDER BY group_name');res.json(q.rows)}));
+app.get('/api/campaigns',auth,route(async(req,res)=>{const q=await pool.query('SELECT * FROM campaigns ORDER BY created_at DESC LIMIT 500');res.json(q.rows)}));
+app.post('/api/campaigns',auth,route(async(req,res)=>{const {title,message,group_name='All Contacts',mode='group',numbers='',schedule_at=null,sender_type='non-masking'}=req.body;if(!title||!message)return res.status(400).json({error:'Campaign title and message are required.'});let list=[];
+if(mode==='single'||mode==='bulk'){list=String(numbers||'').split(/[\n,;]+/).map(phone).filter(phoneOK);if(mode==='single'&&list.length!==1)return res.status(400).json({error:'Single SMS requires exactly one valid number.'})}
+else {const q=group_name==='All Contacts'?await pool.query('SELECT phone FROM contacts'):await pool.query('SELECT phone FROM contacts WHERE group_name=$1',[group_name]);list=q.rows.map(x=>x.phone)}
+list=[...new Set(list)];if(!list.length)return res.status(400).json({error:'No valid recipients found.'});
+const scheduled=schedule_at&&new Date(schedule_at)>new Date();const status=scheduled?'scheduled':'queued';
+const c=await pool.query('INSERT INTO campaigns(title,message,recipient_count,status,provider,created_by,schedule_at,sender_type) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',[String(title).slice(0,160),message,list.length,status,process.env.SMS_PROVIDER||'disabled',req.session.user.id,scheduled?new Date(schedule_at):null,sender_type]);
+for(const p of list)await pool.query('INSERT INTO sms_logs(campaign_id,phone,message,status,error) VALUES($1,$2,$3,$4,$5)',[c.rows[0].id,p,message,status,'Waiting for an approved SMS gateway']);
+res.status(201).json({...c.rows[0],notice:'Campaign saved. No SMS was sent: connect an approved provider API first.'})}));
+app.get('/api/reports',auth,route(async(req,res)=>{const {from,to,status}=req.query;const vals=[],where=[];if(from){vals.push(from);where.push('l.created_at >= $'+vals.length)}if(to){vals.push(to);where.push('l.created_at < ($'+vals.length+'::date + interval \'1 day\')')}if(status&&status!=='all'){vals.push(status);where.push('l.status=$'+vals.length)}const q=await pool.query('SELECT l.*,c.title campaign_title FROM sms_logs l LEFT JOIN campaigns c ON c.id=l.campaign_id '+(where.length?'WHERE '+where.join(' AND '):'')+' ORDER BY l.created_at DESC LIMIT 5000',vals);res.json(q.rows)}));
+app.get('/api/templates',auth,route(async(req,res)=>{const q=await pool.query('SELECT * FROM templates ORDER BY created_at DESC');res.json(q.rows)}));
+app.post('/api/templates',auth,route(async(req,res)=>{const {name,message}=req.body;if(!name||!message)return res.status(400).json({error:'Name and message required.'});const q=await pool.query('INSERT INTO templates(name,message) VALUES($1,$2) RETURNING *',[name,message]);res.status(201).json(q.rows[0])}));
+app.get('/api/users',auth,admin,route(async(req,res)=>{const q=await pool.query('SELECT id,name,email,role,active,created_at FROM users ORDER BY created_at');res.json(q.rows)}));
+app.post('/api/users',auth,admin,route(async(req,res)=>{const {name,email,password,role='user'}=req.body;if(!name||!email||!password||String(password).length<12)return res.status(400).json({error:'Name, email and password (minimum 12 characters) are required.'});const hash=await bcrypt.hash(password,12);const q=await pool.query('INSERT INTO users(name,email,password_hash,role) VALUES($1,$2,$3,$4) RETURNING id,name,email,role,active',[name,String(email).toLowerCase(),hash,role==='admin'?'admin':'user']);res.status(201).json(q.rows[0])}));
+app.patch('/api/users/:id',auth,admin,route(async(req,res)=>{if(String(req.params.id)===String(req.session.user.id))return res.status(400).json({error:'You cannot deactivate your own account.'});const q=await pool.query('UPDATE users SET active=$1,role=$2 WHERE id=$3 RETURNING id,name,email,role,active',[!!req.body.active,req.body.role==='admin'?'admin':'user',req.params.id]);res.json(q.rows[0]||{})}));
+app.get('/api/inbox',auth,route(async(req,res)=>{const q=await pool.query('SELECT * FROM incoming_sms ORDER BY received_at DESC LIMIT 500');res.json(q.rows)}));
+app.post('/api/inbox/simulate',auth,admin,route(async(req,res)=>{const {phone:from,message}=req.body;if(!phoneOK(from)||!message)return res.status(400).json({error:'Valid sender number and message required.'});const q=await pool.query('INSERT INTO incoming_sms(sender_phone,message) VALUES($1,$2) RETURNING *',[phone(from),message]);res.status(201).json({...q.rows[0],notice:'Stored as a test inbox entry, not received from mobile network.'})}));
+app.get('/api/automation',auth,route(async(req,res)=>{const q=await pool.query('SELECT * FROM auto_reply_rules ORDER BY id');res.json(q.rows)}));
+app.post('/api/automation',auth,admin,route(async(req,res)=>{const {keyword,reply,active=true}=req.body;if(!keyword||!reply)return res.status(400).json({error:'Keyword and reply required.'});const q=await pool.query('INSERT INTO auto_reply_rules(keyword,reply,active) VALUES($1,$2,$3) RETURNING *',[keyword,reply,!!active]);res.status(201).json(q.rows[0])}));
+app.get('/api/settings',auth,route(async(req,res)=>res.json({provider:process.env.SMS_PROVIDER||'disabled',senderId:process.env.SMS_SENDER_ID||'',sendingEnabled:false,balance:null,reason:'Provider API is not configured. Add approved credentials and adapter after receiving official documentation.'})));
+app.post('/api/otp/request',auth,route(async(req,res)=>{if(!phoneOK(req.body.phone))return res.status(400).json({error:'Valid phone number required.'});res.status(503).json({error:'OTP sending is unavailable until an approved SMS gateway is connected.'})}));
 app.get('*',(req,res)=>res.sendFile(require('path').join(__dirname,'public','index.html')));
-app.use((err,req,res,next)=>{console.error(err);res.status(err.code==='23505'?409:500).json({error:err.code==='23505'?'This record already exists.':'Server error. Check server logs.'});});
-const port=process.env.PORT||3000;
-initDb().then(()=>app.listen(port,()=>console.log('FahimSMS listening on '+port))).catch(err=>{console.error('Database initialization failed:',err);process.exit(1);});
+app.use((err,req,res,next)=>{console.error(err);res.status(err.code==='23505'?409:500).json({error:err.code==='23505'?'This record already exists.':'Server error. Check server logs.'})});
+const port=process.env.PORT||3000;initDb().then(()=>app.listen(port,()=>console.log('FahimSMS listening on '+port))).catch(e=>{console.error('Database initialization failed:',e);process.exit(1)});
