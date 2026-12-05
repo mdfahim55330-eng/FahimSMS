@@ -24,7 +24,7 @@ app.use('/api/auth', rateLimit({ windowMs: 15*60*1000, limit: 30 }));
 const asyncRoute = fn => (req,res,next) => Promise.resolve(fn(req,res,next)).catch(next);
 const auth = (req,res,next) => req.session.user ? next() : res.status(401).json({error:'Please sign in.'});
 const admin = (req,res,next) => req.session.user?.role === 'admin' ? next() : res.status(403).json({error:'Administrator access required.'});
-const validPhone = p => /^\\+?[0-9]{10,15}$/.test(String(p).replace(/[\\s()-]/g,''));
+const validPhone = p => /^\+?[0-9]{10,15}$/.test(String(p).replace(/[\s()-]/g,''));
 
 app.get('/api/health', asyncRoute(async(req,res) => {
   await pool.query('SELECT 1'); res.json({ok:true, app:'FahimSMS', database:'connected'});
@@ -60,7 +60,7 @@ app.get('/api/contacts',auth,asyncRoute(async(req,res)=>{
 app.post('/api/contacts',auth,asyncRoute(async(req,res)=>{
   const {name='',phone,group_name='General'}=req.body;
   if(!validPhone(phone)) return res.status(400).json({error:'Enter a valid phone number with country code where needed.'});
-  const p=String(phone).replace(/[\\s()-]/g,'');
+  const p=String(phone).replace(/[\s()-]/g,'');
   const q=await pool.query('INSERT INTO contacts(name,phone,group_name) VALUES($1,$2,$3) ON CONFLICT(phone) DO UPDATE SET name=EXCLUDED.name,group_name=EXCLUDED.group_name RETURNING *',[name,p,group_name||'General']);
   res.status(201).json(q.rows[0]);
 }));
@@ -71,7 +71,7 @@ app.post('/api/contacts/import',auth,asyncRoute(async(req,res)=>{
   for(const row of rows.slice(1,5001)){
     const [name,phone,group='General']=row;
     if(!validPhone(phone)){skipped++;continue;}
-    const p=String(phone).replace(/[\\s()-]/g,'');
+    const p=String(phone).replace(/[\s()-]/g,'');
     const q=await pool.query('INSERT INTO contacts(name,phone,group_name) VALUES($1,$2,$3) ON CONFLICT(phone) DO NOTHING',[name||'',p,group||'General']);
     q.rowCount?added++:skipped++;
   }
