@@ -1,0 +1,56 @@
+const { Pool } = require('pg');
+const bcrypt = require('bcryptjs');
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL && !/localhost|127\\.0\\.0\\.1/.test(process.env.DATABASE_URL)
+    ? { rejectUnauthorized: false } : false,
+  max: 10,
+  idleTimeoutMillis: 30000
+});
+pool.on('error', err => console.error('Unexpected PostgreSQL error:', err.message));
+
+async function initDb() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id BIGSERIAL PRIMARY KEY, name VARCHAR(120) NOT NULL,
+      email VARCHAR(190) UNIQUE NOT NULL, password_hash TEXT NOT NULL,
+      role VARCHAR(20) NOT NULL DEFAULT 'user', active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS contacts (
+      id BIGSERIAL PRIMARY KEY, name VARCHAR(120) NOT NULL DEFAULT '',
+      phone VARCHAR(20) NOT NULL, group_name VARCHAR(100) NOT NULL DEFAULT 'General',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), UNIQUE(phone)
+    );
+    CREATE TABLE IF NOT EXISTS campaigns (
+      id BIGSERIAL PRIMARY KEY, title VARCHAR(160) NOT NULL,
+      message TEXT NOT NULL, recipient_count INTEGER NOT NULL DEFAULT 0,
+      status VARCHAR(30) NOT NULL DEFAULT 'draft',
+      provider VARCHAR(50) NOT NULL DEFAULT 'disabled',
+      created_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS sms_logs (
+      id BIGSERIAL PRIMARY KEY, campaign_id BIGINT REFERENCES campaigns(id) ON DELETE SET NULL,
+      phone VARCHAR(20) NOT NULL, message TEXT NOT NULL,
+      status VARCHAR(30) NOT NULL DEFAULT 'queued', provider_message_id TEXT,
+      error TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS templates (
+      id BIGSERIAL PRIMARY KEY, name VARCHAR(120) NOT NULL, message TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_sms_logs_created ON sms_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_contacts_group ON contacts(group_name);
+  `);
+  const email = (process.env.ADMIN_EMAIL || 'admin@example.com').toLowerCase();
+  const password = process.env.ADMIN_PASSWORD || 'ChangeThisStrongPassword!';
+  const exists = await pool.query('SELECT id FROM users WHERE email=$1', [email]);
+  if (!exists.rowCount) {
+    const hash = await bcrypt.hash(password, 12);
+    await pool.query('INSERT INTO users(name,email,password_hash,role) VALUES($1,$2,$3,$4)',
+      [process.env.ADMIN_NAME || 'Administrator', email, hash, 'admin']);
+    console.log('Initial admin created:', email);
+  }
+}
+module.exports = { pool, initDb };
