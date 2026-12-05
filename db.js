@@ -44,7 +44,8 @@ async function initDb() {
     CREATE INDEX IF NOT EXISTS idx_contacts_group ON contacts(group_name);
   `);
   const email = (process.env.ADMIN_EMAIL || 'admin@example.com').toLowerCase();
-  const password = process.env.ADMIN_PASSWORD || 'ChangeThisStrongPassword!';
+  const password = process.env.ADMIN_PASSWORD;
+  if (!password || password.length < 12) throw new Error('Set ADMIN_PASSWORD to a strong password of at least 12 characters before startup.');
   const exists = await pool.query('SELECT id FROM users WHERE email=$1', [email]);
   if (!exists.rowCount) {
     const hash = await bcrypt.hash(password, 12);
