@@ -44,8 +44,15 @@ else {const q=group_name==='All Contacts'?await pool.query('SELECT phone FROM co
 list=[...new Set(list)];if(!list.length)return res.status(400).json({error:'No valid recipients found.'});
 const scheduled=schedule_at&&new Date(schedule_at)>new Date();const canSend=gatewayConfigured()&&!scheduled;const status=scheduled?'scheduled':'queued';
 const c=await pool.query('INSERT INTO campaigns(title,message,recipient_count,status,provider,created_by,schedule_at,sender_type) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',[String(title).slice(0,160),message,list.length,status,process.env.SMS_PROVIDER||'disabled',req.session.user.id,scheduled?new Date(schedule_at):null,sender_type]);
-for(const p of list)await pool.query('INSERT INTO sms_logs(campaign_id,phone,message,status,error) VALUES($1,$2,$3,$4,$5)',[c.rows[0].id,p,message,status,'Waiting for an approved SMS gateway']);
-res.status(201).json({...c.rows[0],notice:'Campaign saved. No SMS was sent: connect an approved provider API first.'})}));
+let sent=0,failed=0;
+for(const p of list){
+ if(canSend){
+  try{const result=await sendViaGateway(p,message,sender_type);await pool.query('INSERT INTO sms_logs(campaign_id,phone,message,status,provider_message_id) VALUES($1,$2,$3,$4,$5)',[c.rows[0].id,p,message,'sent',result.providerId]);sent++}
+  catch(e){await pool.query('INSERT INTO sms_logs(campaign_id,phone,message,status,error) VALUES($1,$2,$3,$4,$5)',[c.rows[0].id,p,message,'failed',String(e.message).slice(0,500)]);failed++}
+ }else{await pool.query('INSERT INTO sms_logs(campaign_id,phone,message,status,error) VALUES($1,$2,$3,$4,$5)',[c.rows[0].id,p,message,status,scheduled?'Waiting for scheduler worker':'Waiting for an approved SMS gateway'])}
+}
+if(canSend)await pool.query('UPDATE campaigns SET status=$1 WHERE id=$2',[failed?(sent?'partial':'failed'):'submitted',c.rows[0].id]);
+res.status(201).json({...c.rows[0],sent,failed,notice:canSend?('Provider accepted '+sent+' message(s); '+failed+' failed. Check delivery reports for final status.'):'Campaign saved as '+status+'. '+(scheduled?'A scheduler worker is still required to send it later.':'No SMS was sent: configure an approved provider API first.')})}));
 app.get('/api/reports',auth,route(async(req,res)=>{const {from,to,status}=req.query;const vals=[],where=[];if(from){vals.push(from);where.push('l.created_at >= $'+vals.length)}if(to){vals.push(to);where.push('l.created_at < ($'+vals.length+'::date + interval \'1 day\')')}if(status&&status!=='all'){vals.push(status);where.push('l.status=$'+vals.length)}const q=await pool.query('SELECT l.*,c.title campaign_title FROM sms_logs l LEFT JOIN campaigns c ON c.id=l.campaign_id '+(where.length?'WHERE '+where.join(' AND '):'')+' ORDER BY l.created_at DESC LIMIT 5000',vals);res.json(q.rows)}));
 app.get('/api/templates',auth,route(async(req,res)=>{const q=await pool.query('SELECT * FROM templates ORDER BY created_at DESC');res.json(q.rows)}));
 app.post('/api/templates',auth,route(async(req,res)=>{const {name,message}=req.body;if(!name||!message)return res.status(400).json({error:'Name and message required.'});const q=await pool.query('INSERT INTO templates(name,message) VALUES($1,$2) RETURNING *',[name,message]);res.status(201).json(q.rows[0])}));
