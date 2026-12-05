@@ -8,6 +8,9 @@ const bcrypt = require('bcryptjs');
 const { parse } = require('csv-parse/sync');
 const { pool, initDb } = require('./db');
 
+if (process.env.NODE_ENV === 'production' && (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32)) {
+  throw new Error('Set SESSION_SECRET to a random value of at least 32 characters in production.');
+}
 const app = express();
 app.set('trust proxy', 1);
 app.use(helmet({ contentSecurityPolicy: false }));
@@ -15,7 +18,7 @@ app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 app.use(session({
   store: new PgSession({ pool, tableName: 'session', createTableIfMissing: true }),
-  secret: process.env.SESSION_SECRET || 'development-only-change-me',
+  secret: process.env.SESSION_SECRET || 'local-development-only-change-this-secret',
   resave: false, saveUninitialized: false,
   cookie: { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 8*60*60*1000 }
 }));
