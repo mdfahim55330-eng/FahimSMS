@@ -15,7 +15,7 @@ const method=(process.env.SMS_API_METHOD||'POST').toUpperCase();if(!['POST','PUT
 const raw=process.env.SMS_API_BODY_JSON||'{"to":"{{to}}","message":"{{message}}","sender":"{{sender}}"}';
 const rendered=raw.replace(/\{\{(to|message|sender)\}\}/g,(_,k)=>JSON.stringify(({to,message,sender:process.env.SMS_SENDER_ID||''})[k]).slice(1,-1));
 let body;try{body=JSON.parse(rendered)}catch{throw new Error('SMS_API_BODY_JSON is not valid JSON after placeholder substitution.')}
-const headers={'Content-Type':'application/json','Accept':'application/json'};const authHeader=process.env.SMS_API_AUTH_HEADER||'Authorization';if(process.env.SMS_API_KEY)headers[authHeader]=(process.env.SMS_API_AUTH_PREFIX??'Bearer')+' '+process.env.SMS_API_KEY;
+const headers={'Content-Type':'application/json','Accept':'application/json'};const authHeader=process.env.SMS_API_AUTH_HEADER||'Authorization';if(process.env.SMS_API_KEY)headers[authHeader]=((process.env.SMS_API_AUTH_PREFIX||'Bearer').trim()?((process.env.SMS_API_AUTH_PREFIX||'Bearer').trim()+' '):'')+process.env.SMS_API_KEY;
 const response=await fetch(u,{method,headers,body:JSON.stringify(body),signal:AbortSignal.timeout(20000)});const text=await response.text();let data={};try{data=JSON.parse(text)}catch{}
 if(!response.ok)throw new Error('Provider HTTP '+response.status+': '+String(data.message||data.error||text||'Request rejected').slice(0,250));
 const path=process.env.SMS_API_SUCCESS_PATH;if(path){const value=path.split('.').reduce((o,k)=>o?.[k],data);const expected=process.env.SMS_API_SUCCESS_VALUE??'true';if(String(value)!==expected)throw new Error('Provider response did not match configured success field.')}
